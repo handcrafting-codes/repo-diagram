@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+  :root { --bg:#f7f7f5; --panel:#ffffff; --fg:#1d1d1f; --muted:#6b6b70; --line:#e3e3e0; --accent:#2563eb; --chip:#f0f0ee; }
+  :root[data-theme="dark"] { --bg:#15161a; --panel:#1d1f24; --fg:#e8e8ea; --muted:#9a9aa3; --line:#2c2e35; --accent:#7aa2ff; --chip:#26282f; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  body { display:grid; grid-template-rows:auto 1fr; }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:15px; font-weight:600; margin:0; white-space:nowrap; }
+  header .meta { color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; }
+  .tools { display:flex; gap:6px; }
+  button { font:inherit; font-size:12px; color:var(--fg); background:var(--chip); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  main { display:grid; grid-template-columns:1fr 340px; min-height:0; }
+  #stage { position:relative; overflow:hidden; cursor:grab; min-height:0; }
+  #stage.dragging { cursor:grabbing; }
+  #canvas { position:absolute; left:0; top:0; transform-origin:0 0; }
+  #canvas svg { max-width:none !important; height:auto; display:block; }
+  #canvas g.node { cursor:pointer; }
+  #canvas g.node.sel > * { filter:drop-shadow(0 0 4px var(--accent)); }
+  #canvas g.node.dim, #canvas path.dim, #canvas g.edgeLabel.dim { opacity:.2; }
+  aside { border-left:1px solid var(--line); background:var(--panel); overflow:auto; padding:16px; }
+  aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:18px 0 6px; font-weight:600; }
+  aside h2:first-child { margin-top:0; }
+  aside h3 { font-size:16px; margin:0 0 4px; }
+  .kind { display:inline-block; font-size:11px; padding:1px 8px; border-radius:10px; background:var(--chip); color:var(--muted); }
+  .summary p { margin:0 0 10px; }
+  ul.links { list-style:none; padding:0; margin:0; }
+  ul.links li { padding:6px 0; border-bottom:1px solid var(--line); word-break:break-all; }
+  ul.links code { font-size:12px; }
+  ul.links a { color:var(--accent); font-size:12px; margin-right:10px; text-decoration:none; }
+  ul.links a:hover { text-decoration:underline; }
+  .rel { font-size:13px; padding:2px 0; }
+  .rel span { color:var(--muted); }
+  .rel a { color:var(--accent); cursor:pointer; }
+  .hint { color:var(--muted); font-size:12px; }
+  #render-error { position:absolute; inset:16px; margin:0; padding:12px; background:#fff0f0; color:#8a1111; border:1px solid #f0b4b4; border-radius:8px; white-space:pre-wrap; overflow:auto; display:none; }
+  #src { display:none; position:absolute; inset:16px; margin:0; padding:12px; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:auto; font-size:12px; }
+  .toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:var(--fg); color:var(--bg); padding:6px 12px; border-radius:6px; font-size:12px; opacity:0; transition:opacity .2s; }
+  .toast.show { opacity:1; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; grid-template-rows:1fr 40%; } aside { border-left:0; border-top:1px solid var(--line); } }
+</style>
+{{MERMAID_LIB}}
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <div class="meta" id="meta"></div>
+  <div class="tools">
+    <button id="fit" title="Fit (F)">Fit</button>
+    <button id="zin" title="Zoom in (+)">+</button>
+    <button id="zout" title="Zoom out (-)">−</button>
+    <button id="theme" title="Toggle theme (T)">Theme</button>
+    <button id="srcbtn" title="Show Mermaid source">Source</button>
+    <button id="copy" title="Copy Mermaid source">Copy</button>
+    <button id="svg" title="Download SVG">SVG</button>
+    <button id="png" title="Download PNG">PNG</button>
+  </div>
+</header>
+<main>
+  <div id="stage"><div id="canvas"></div><pre id="render-error"></pre><pre id="src"></pre></div>
+  <aside id="panel"></aside>
+</main>
+<div class="toast" id="toast"></div>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+(function () {
+  const D = JSON.parse(document.getElementById("data").textContent);
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, props, ...kids) => {
+    const e = document.createElement(tag);
+    Object.assign(e, props || {});
+    kids.forEach((k) => e.append(k));
+    return e;
+  };
+  const root = document.documentElement;
+  const stage = $("stage"), canvas = $("canvas"), panel = $("panel");
+  const view = { x: 0, y: 0, k: 1 };
+  let selected = null, nodeEls = {}, drag = null;
+
+  const store = {
+    get(k) {
+      try {
+        return localStorage.getItem(k);
+      } catch (e) {
+        return null;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem(k, v);
+      } catch (e) {
+        /* storage blocked: theme just won't persist */
+      }
+    }
+  };
+
+  $("title").textContent = D.title;
+  document.title = D.title;
+  $("meta").textContent = [D.remote ? D.remote + (D.ref ? " @ " + D.ref.slice(0, 12) : "") : D.root, Object.keys(D.nodes).length + " components"].join("  ·  ");
+  $("src").textContent = D.mermaid;
+  let theme = store.get("repo-diagram-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+
+  const PALETTE = {
+    light: { actor:["#fde68a","#b45309"], ui:["#bfdbfe","#1d4ed8"], service:["#c7d2fe","#4338ca"], module:["#e5e7eb","#4b5563"], data:["#bbf7d0","#15803d"],
+             queue:["#fbcfe8","#be185d"], external:["#fed7aa","#c2410c"], config:["#e9d5ff","#7e22ce"], infra:["#cffafe","#0e7490"] },
+    dark:  { actor:["#4a3a12","#f59e0b"], ui:["#1e3a5f","#60a5fa"], service:["#2e2f63","#818cf8"], module:["#2f3137","#9ca3af"], data:["#173f2a","#4ade80"],
+             queue:["#4a1d36","#f472b6"], external:["#4a2a14","#fb923c"], config:["#3b2352","#c084fc"], infra:["#123d45","#22d3ee"] }
+  };
+
+  function sourceFor(t) {
+    const txt = t === "dark" ? "#e8e8ea" : "#1d1d1f";
+    return D.mermaid + Object.entries(PALETTE[t]).map(([k, [fill, stroke]]) => `  classDef k_${k} fill:${fill},stroke:${stroke},stroke-width:1.5px,color:${txt}`).join("\n") + "\n";
+  }
+
+  function initMermaid(t) {
+    const vars = t === "dark"
+      ? { clusterBkg: "#1b1d22", clusterBorder: "#3a3d46", lineColor: "#7c7f8a", titleColor: "#c9cad0", edgeLabelBackground: "#15161a" }
+      : { clusterBkg: "#fbfbfa", clusterBorder: "#d4d4cf", lineColor: "#8a8a90", titleColor: "#4a4a50", edgeLabelBackground: "#f7f7f5" };
+    mermaid.initialize({ startOnLoad: false, securityLevel: "strict", htmlLabels: false, theme: t === "dark" ? "dark" : "default",
+      flowchart: { htmlLabels: false, curve: "basis", padding: 12, nodeSpacing: 40, rankSpacing: 60, useMaxWidth: false },
+      themeVariables: Object.assign({ fontFamily: "-apple-system, BlinkMacSystemFont, Segoe UI, Inter, sans-serif", fontSize: "14px" }, vars) });
+  }
+
+  async function svgFor(t) {
+    if (D.svg) {
+      return D.svg[t];
+    }
+    initMermaid(t);
+    return (await mermaid.render("rd-" + t, sourceFor(t))).svg;
+  }
+
+  function fail(msg) {
+    $("render-error").textContent = msg;
+    $("render-error").style.display = "block";
+    root.dataset.repoDiagramRender = "error";
+  }
+
+  function apply() {
+    canvas.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.k})`;
+  }
+
+  function fit() {
+    const svg = canvas.querySelector("svg");
+    if (!svg) {
+      return;
+    }
+    const vb = svg.viewBox.baseVal, w = vb && vb.width ? vb.width : svg.getBBox().width, h = vb && vb.height ? vb.height : svg.getBBox().height;
+    svg.setAttribute("width", w);
+    svg.setAttribute("height", h);
+    const r = stage.getBoundingClientRect(), pad = 32;
+    view.k = Math.min((r.width - pad * 2) / w, (r.height - pad * 2) / h, 2);
+    view.x = (r.width - w * view.k) / 2;
+    view.y = (r.height - h * view.k) / 2;
+    apply();
+  }
+
+  function zoomAt(f, cx, cy) {
+    const k = Math.max(0.1, Math.min(8, view.k * f));
+    view.x = cx - (cx - view.x) * (k / view.k);
+    view.y = cy - (cy - view.y) * (k / view.k);
+    view.k = k;
+    apply();
+  }
+
+  stage.addEventListener("wheel", (e) => {
+    if (e.target.closest("#src, #render-error")) {
+      return;
+    }
+    e.preventDefault();
+    const r = stage.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) {
+      zoomAt(Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.01)), e.clientX - r.left, e.clientY - r.top);
+    } else {
+      view.x -= e.deltaX;
+      view.y -= e.deltaY;
+      apply();
+    }
+  }, { passive: false });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.button === 0 && !e.target.closest("#src, #render-error")) {
+      drag = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
+    }
+  });
+  addEventListener("pointermove", (e) => {
+    if (!drag) {
+      return;
+    }
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) {
+      return;
+    }
+    drag.moved = true;
+    stage.classList.add("dragging");
+    view.x = drag.vx + dx;
+    view.y = drag.vy + dy;
+    apply();
+  });
+  addEventListener("pointerup", () => {
+    setTimeout(() => {
+      drag = null;
+    }, 0);
+    stage.classList.remove("dragging");
+  });
+
+  function idFromEl(g) {
+    const m = (g.getAttribute("data-id") || g.id || "").match(/(?:^|-)n_([A-Za-z][A-Za-z0-9_]*?)(?:-\d+)?$/);
+    return m && D.nodes[m[1]] ? m[1] : null;
+  }
+
+  function bindNodes() {
+    nodeEls = {};
+    canvas.querySelectorAll("g.node").forEach((g) => {
+      const id = idFromEl(g);
+      if (!id) {
+        return;
+      }
+      nodeEls[id] = g;
+      g.addEventListener("click", (e) => {
+        if (drag && drag.moved) {
+          return;
+        }
+        e.stopPropagation();
+        select(id);
+      });
+    });
+    canvas.querySelector("svg").addEventListener("click", () => {
+      if (!(drag && drag.moved)) {
+        select(null);
+      }
+    });
+    root.dataset.repoDiagramNodesBound = String(Object.keys(nodeEls).length);
+  }
+
+  function highlight(id) {
+    if (!id) {
+      canvas.querySelectorAll(".dim, .sel").forEach((x) => x.classList.remove("dim", "sel"));
+      return;
+    }
+    const n = D.nodes[id], keep = new Set([id, ...n.out.map((o) => o.to), ...n.in.map((i) => i.from)]);
+    Object.entries(nodeEls).forEach(([k, g]) => {
+      g.classList.toggle("dim", !keep.has(k));
+      g.classList.toggle("sel", k === id);
+    });
+    const live = new Set(D.edges.filter((e) => e.from === id || e.to === id).map((e) => "e" + e.i));
+    canvas.querySelectorAll("path.flowchart-link[data-id]").forEach((p) => p.classList.toggle("dim", !live.has(p.getAttribute("data-id"))));
+    canvas.querySelectorAll("g.edgeLabel g.label[data-id]").forEach((l) => l.parentNode.classList.toggle("dim", !live.has(l.getAttribute("data-id"))));
+  }
+
+  function select(id) {
+    selected = id;
+    highlight(id);
+    renderPanel();
+  }
+
+  function linkRow(l) {
+    const li = el("li", null, el("code", { textContent: l.path }), el("br"));
+    if (D.editor !== "none" && l.editor) {
+      li.append(el("a", { href: l.editor, textContent: "Open in " + D.editor }));
+    }
+    if (l.remote) {
+      li.append(el("a", { href: l.remote, target: "_blank", rel: "noopener", textContent: "Remote" }));
+    }
+    if (l.file) {
+      li.append(el("a", { href: l.file, target: "_blank", textContent: "File" }));
+    }
+    return li;
+  }
+
+  function relSection(title, list, key) {
+    if (!list.length) {
+      return;
+    }
+    panel.append(el("h2", { textContent: title }));
+    list.forEach((r) => {
+      const a = el("a", { textContent: D.nodes[r[key]].label });
+      a.onclick = () => select(r[key]);
+      const row = el("div", { className: "rel" }, a);
+      if (r.label) {
+        row.append(el("span", { textContent: "  " + r.label }));
+      }
+      if (r.style === "dashed") {
+        row.append(el("span", { textContent: "  (inferred)" }));
+      }
+      if (r.evidence) {
+        const ev = r.evidence;
+        const href = (D.editor !== "none" && ev.editor) || ev.remote || ev.file;
+        if (href) {
+          row.append(" ", el("a", { href: href, textContent: "evidence", title: ev.path }));
+        } else {
+          row.append(" ", el("code", { textContent: ev.path }));
+        }
+      }
+      panel.append(row);
+    });
+  }
+
+  function renderPanel() {
+    panel.replaceChildren();
+    if (!selected) {
+      panel.append(el("h2", { textContent: "Overview" }));
+      const s = el("div", { className: "summary" });
+      String(D.summary || "").split(/\n\s*\n/).filter(Boolean).forEach((p) => s.append(el("p", { textContent: p.trim() })));
+      panel.append(s, el("p", { className: "hint", textContent: "Click a component for its files and relationships. Drag to pan, ⌘/Ctrl + scroll to zoom, F to fit, Esc to clear." }));
+      if (D.remote && D.pushed === false) {
+        panel.append(el("p", { className: "hint", textContent: "HEAD is not pushed; remote links point at " + D.ref + "." }));
+      }
+      return;
+    }
+    const n = D.nodes[selected];
+    panel.append(el("h3", { textContent: n.label }), el("span", { className: "kind", textContent: n.kind }));
+    if (n.description) {
+      panel.append(el("p", { textContent: n.description }));
+    }
+    if (n.links.length) {
+      panel.append(el("h2", { textContent: "Files" }));
+      const ul = el("ul", { className: "links" });
+      n.links.forEach((l) => ul.append(linkRow(l)));
+      panel.append(ul);
+    }
+    relSection("Calls / uses", n.out, "to");
+    relSection("Used by", n.in, "from");
+  }
+
+  async function render() {
+    try {
+      const first = !canvas.querySelector("svg");
+      canvas.innerHTML = await svgFor(theme);
+      bindNodes();
+      if (first) {
+        fit();
+      } else {
+        const svg = canvas.querySelector("svg"), vb = svg.viewBox.baseVal;
+        svg.setAttribute("width", vb.width);
+        svg.setAttribute("height", vb.height);
+      }
+      if (selected) {
+        highlight(selected);
+      }
+      root.dataset.repoDiagramRender = "ok";
+    } catch (err) {
+      fail("Mermaid render failed:\n" + ((err && err.message) || err) + "\n\n" + D.mermaid);
+    }
+  }
+
+  async function prerender() {
+    try {
+      for (const t of ["light", "dark"]) {
+        document.body.append(el("textarea", { id: "pre-" + t, hidden: true, textContent: await svgFor(t) }));
+      }
+      root.dataset.repoDiagramRender = "ok";
+    } catch (err) {
+      fail("Mermaid render failed:\n" + ((err && err.message) || err));
+    }
+  }
+
+  function toast(t) {
+    const x = $("toast");
+    x.textContent = t;
+    x.classList.add("show");
+    setTimeout(() => x.classList.remove("show"), 1400);
+  }
+
+  function svgString() {
+    const svg = canvas.querySelector("svg").cloneNode(true);
+    svg.querySelectorAll(".dim, .sel").forEach((x) => x.classList.remove("dim", "sel"));
+    svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    return new XMLSerializer().serializeToString(svg);
+  }
+
+  function download(name, blob) {
+    const a = el("a", { href: URL.createObjectURL(blob), download: name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  const slug = D.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "diagram";
+  const zoomCenter = (f) => {
+    const r = stage.getBoundingClientRect();
+    zoomAt(f, r.width / 2, r.height / 2);
+  };
+
+  $("fit").onclick = fit;
+  $("zin").onclick = () => zoomCenter(1.25);
+  $("zout").onclick = () => zoomCenter(0.8);
+  $("theme").onclick = () => {
+    theme = theme === "dark" ? "light" : "dark";
+    store.set("repo-diagram-theme", theme);
+    root.dataset.theme = theme;
+    render();
+  };
+  $("srcbtn").onclick = () => {
+    const s = $("src");
+    s.style.display = s.style.display === "block" ? "none" : "block";
+  };
+  $("copy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(D.mermaid);
+      toast("Mermaid source copied");
+    } catch (e) {
+      toast("Clipboard blocked; use Source");
+    }
+  };
+  $("svg").onclick = () => download(slug + ".svg", new Blob([svgString()], { type: "image/svg+xml" }));
+  $("png").onclick = () => {
+    const svg = canvas.querySelector("svg"), w = +svg.getAttribute("width"), h = +svg.getAttribute("height"), scale = 2;
+    const img = new Image();
+    img.onload = () => {
+      const c = el("canvas", { width: w * scale, height: h * scale }), ctx = c.getContext("2d");
+      ctx.fillStyle = getComputedStyle(document.body).backgroundColor;
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob((b) => download(slug + ".png", b));
+    };
+    img.onerror = () => toast("PNG export failed; use SVG");
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgString());
+  };
+  addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) {
+      return;
+    }
+    const k = e.key.toLowerCase();
+    if (k === "f") {
+      fit();
+    } else if (k === "escape") {
+      select(null);
+    } else if (k === "+" || k === "=") {
+      zoomCenter(1.25);
+    } else if (k === "-") {
+      zoomCenter(0.8);
+    } else if (k === "t") {
+      $("theme").click();
+    }
+  });
+  addEventListener("resize", fit);
+
+  root.dataset.theme = theme;
+  renderPanel();
+  if (!D.svg && typeof mermaid === "undefined") {
+    fail("No pre-rendered SVG and no Mermaid library in this file.");
+  } else if (location.hash === "#prerender") {
+    prerender();
+  } else {
+    render();
+  }
+})();
+</script>
+</body>
+</html>
